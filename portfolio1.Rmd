@@ -1,0 +1,194 @@
+---
+title: "Microbiome Analysis Portfolio"
+author: "Adeola Patience Idowu"
+date: "`r Sys.Date()`"
+output: 
+  pdf_document:
+    toc: true
+    number_sections: true
+    fig_caption: true
+---
+
+1. Executive Summary
+This portfolio demonstrates a reproducible bioinformatics workflow for analyzing omics data. The pipeline processes raw abundance files, performs rigorous statistical testing, and visualizes community structure using multivariate methods (NMDS and Hierarchical Clustering).
+
+Privacy Note: To ensure data privacy, this analysis is performed on synthetically generated data that mimics the structure of the original biological dataset. All variable names have been anonymized.
+
+2. Synthetic Data Generation
+We simulate the raw .tsv files to replicate the data ingestion process without exposing sensitive information.
+
+# 1. Setup Simulation Directory
+sim_dir <- "simulated_omics_data"
+if(dir.exists(sim_dir)) unlink(sim_dir, recursive = TRUE)
+dir.create(sim_dir)
+
+# 2. Define Groups (Using original codes to demonstrate parsing)
+groups <- c("NN", "PN", "N5", "N10", "NC15", "NC20")
+set.seed(555) # Reproducibility
+
+# 3. Generate 30 Simulated Files
+for(i in 1:30) {
+  grp <- sample(groups, 1)
+  filename <- file.path(sim_dir, paste0(grp, "_Sample_", i, ".tsv"))
+  
+  # Fake Taxonomy
+  taxa <- c(
+    "k__Bacteria;p__Firmicutes;c__Clostridia;o__Clostridiales;f__Lachnospiraceae;g__Roseburia;s__intestinalis",
+    "k__Bacteria;p__Bacteroidetes;c__Bacteroidia;o__Bacteroidales;f__Bacteroidaceae;g__Bacteroides;s__fragilis",
+    "k__Bacteria;p__Proteobacteria;c__Gammaproteobacteria;o__Enterobacteriales;f__Enterobacteriaceae;g__Escherichia;s__coli",
+    "k__Bacteria;p__Actinobacteria;c__Actinobacteria;o__Bifidobacteriales;f__Bifidobacteriaceae;g__Bifidobacterium;s__longum",
+    "k__Bacteria;p__Firmicutes;c__Bacilli;o__Lactobacillales;f__Lactobacillaceae;g__Lactobacillus;s__reuteri"
+  )
+  
+  # Random Counts
+  counts <- sample(0:800, length(taxa), replace = TRUE)
+  df <- data.frame(Taxon = taxa, Abundance = counts)
+  
+  # Write file: Line 1 = Metadata (Comment), Line 2 = Headers
+  writeLines(paste0("# Sequencing Run ID: ", sample(1000:9999, 1)), filename)
+  suppressWarnings(write.table(df, filename, sep="\t", row.names=FALSE, quote=FALSE, append=TRUE))
+}
+
+# Load Libraries
+packages <- c("tidyverse","vegan","rstatix","FSA","ggpubr","kableExtra","pheatmap","dendextend")
+invisible(lapply(packages, function(x) {
+  if(!requireNamespace(x, quietly=TRUE)) install.packages(x)
+  library(x, character.only = TRUE)
+}))
+
+# --- CUSTOM FUNCTION: Robust File Parser ---
+process_tax_file <- function(file_path){
+  # Read all lines
+  lines <- readLines(file_path)
+  
+  # Filter: Keep lines that DO NOT start with '#' (Removes metadata, keeps header)
+  lines <- lines[!grepl("^#", lines)]
+  
+  # Write to temp and read
+  temp_file <- tempfile(fileext = ".tsv")
+  writeLines(lines, temp_file)
+  
+  df <- read_tsv(temp_file, col_types = cols(.default = "c"), show_col_types = FALSE)
+  
+  # Dynamic Column Selection
+  sample_name <- tools::file_path_sans_ext(basename(file_path))
+  abundance_col <- tail(names(df), 1) # Assumes last col is abundance
+  
+  df_clean <- df %>%
+    select(Taxon, all_of(abundance_col)) %>%
+    rename(Abundance = !!rlang::sym(abundance_col)) %>%
+    mutate(Sample = sample_name,
+           Abundance = as.numeric(Abundance)) %>%
+    tidyr::separate(Taxon, into = c("Kingdom","Phylum","Class","Order","Family","Genus","Species"),
+                    sep = ";", fill = "right", remove = FALSE) %>%
+    mutate(across(Kingdom:Species, ~str_remove(.x, "^[a-z]__")))
+  
+  return(df_clean)
+}
+
+# Run the pipeline
+tsv_files <- list.files(sim_dir, pattern = "\\.tsv$", full.names = TRUE)
+all_taxa <- map_dfr(tsv_files, process_tax_file)
+
+# Create OTU Matrix (Sample x Phylum)
+otu_matrix <- all_taxa %>%
+  group_by(Sample, Phylum) %>%
+  summarise(Abundance = sum(Abundance, na.rm = TRUE), .groups = "drop") %>%
+  pivot_wider(names_from = Phylum, values_from = Abundance, values_fill = 0) %>%
+  column_to_rownames("Sample")
+#4. Diversity Analysis
+Alpha Diversity (Boxplots)
+We calculate Shannon, Simpson, and Observed Richness, then apply the anonymization logic.
+# 1. Calculate Indices
+alpha_df <- tibble(
+  Sample = rownames(otu_matrix),
+  Shannon = vegan::diversity(otu_matrix, index = "shannon"),
+  Simpson = vegan::diversity(otu_matrix, index = "simpson"),
+  Observed = rowSums(otu_matrix > 0)
+)
+
+# 2. Anonymize Groups
+alpha_df <- alpha_df %>%
+  mutate(OriginalGroup = str_extract(Sample, "^[^_]+"),
+         TreatmentGroup = case_when(
+           OriginalGroup == "NN" ~ "Control (-)",
+           OriginalGroup == "PN" ~ "Control (+)",
+           OriginalGroup == "N5" ~ "Dose A",
+           OriginalGroup == "N10" ~ "Dose B",
+           OriginalGroup == "N15" ~ "Dose C",
+           OriginalGroup == "N20" ~ "Dose D",
+           TRUE ~ "Other"
+         ))
+
+# 3. Plot Panel
+alpha_long <- alpha_df %>%
+  pivot_longer(cols = c("Shannon", "Simpson", "Observed"), names_to = "Metric", values_to = "Value")
+
+ggplot(alpha_long, aes(x = TreatmentGroup, y = Value, fill = TreatmentGroup)) +
+  geom_boxplot(alpha = 0.7, outlier.shape = NA) +
+  geom_jitter(width = 0.2, size = 1.5, alpha = 0.5) +
+  facet_wrap(~Metric, scales = "free_y") +
+  theme_bw() +
+  labs(title = "Alpha Diversity Indices", x = NULL, y = "Value") +
+  theme(axis.text.x = element_blank(), axis.ticks.x = element_blank())
+  
+ 5. Statistical Tests
+We perform a Kruskal-Wallis test followed by Dunn's post-hoc test for the Shannon index.
+kruskal_res <- kruskal.test(Shannon ~ TreatmentGroup, data = alpha_df)
+print(kruskal_res)
+
+dunn_res <- FSA::dunnTest(Shannon ~ TreatmentGroup, data = alpha_df, method = "bh")
+head(dunn_res$res) %>% kbl(caption = "Dunn's Test Results (Top 6)") %>% kable_styling(latex_options = "hold_position")
+
+5. Advanced Visualization
+NMDS with Group Centroids
+We use Non-metric Multidimensional Scaling (NMDS) to visualize beta diversity. The large diamonds represent the centroid (center) of each treatment group.
+
+# Prepare Data
+metadata <- alpha_df %>% column_to_rownames("Sample")
+otu_aligned <- otu_matrix[rownames(metadata), ]
+
+# Run NMDS
+set.seed(123)
+nmds_res <- metaMDS(otu_aligned, distance = "bray", k = 2, trymax = 20, trace = FALSE)
+
+# Extract Scores
+nmds_df <- as.data.frame(scores(nmds_res, display = "sites")) %>%
+  rownames_to_column("Sample") %>%
+  left_join(alpha_df, by = "Sample")
+
+# Calculate Centroids
+centroids <- nmds_df %>%
+  group_by(TreatmentGroup) %>%
+  summarise(NMDS1 = mean(NMDS1), NMDS2 = mean(NMDS2), .groups = "drop")
+
+# Plot
+ggplot() +
+  geom_point(data = nmds_df, aes(x = NMDS1, y = NMDS2, color = TreatmentGroup), alpha = 0.5) +
+  geom_point(data = centroids, aes(x = NMDS1, y = NMDS2, color = TreatmentGroup), size = 6, shape = 18) +
+  theme_bw() +
+  labs(title = paste0("NMDS Plot (Stress = ", round(nmds_res$stress, 3), ")"), 
+       subtitle = "Diamonds indicate group centroids")
+       
+Heatmap with Fixed Treatment Colors
+Visualizing the most abundant taxa with explicit color mapping for treatments.
+# Log Transform Data
+otu_log <- log10(as.matrix(otu_aligned) + 1)
+
+# Define Colors Explicitly
+treat_colors <- c("Control (-)" = "#333333", "Control (+)" = "#999999", 
+                  "Dose A" = "#A6CEE3", "Dose B" = "#1F78B4", 
+                  "Dose C" = "#B2DF8A", "Dose D" = "#33A02C")
+ann_colors <- list(TreatmentGroup = treat_colors)
+
+# Plot
+pheatmap(t(otu_log), 
+         cluster_rows = TRUE, cluster_cols = TRUE,
+         annotation_col = metadata["TreatmentGroup"],
+         annotation_colors = ann_colors,
+         show_colnames = FALSE, fontsize_row = 9,
+         main = "Heatmap of Bacterial Phyla (Log10 Abundance)",
+         color = colorRampPalette(c("navy", "white", "firebrick3"))(50))
+```{r setup, include=FALSE}
+# Global settings
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
